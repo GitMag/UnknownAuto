@@ -140,21 +140,26 @@ UnknownAuto reads it like this:
 
 ### Rooted phones
 
-A single APK gets the Play mark on any phone (installer screen launched as shell). A **split**
-XAPK can't go through that screen — it takes only one APK — so Android normally can't mark a
-split. On a **rooted** phone UnknownAuto gets around this: it creates the install session
-**under Google Play's own account** (`su <play-uid> pm install-create -i com.android.vending`),
-then writes the APKs and commits as **root**. Android records Play as both the *initiating* and
-the *installing* package, so the result is a normal, Play‑marked install of a multi‑APK app,
-OBB files placed, no taps. (Writing and committing run as root because a session's owner can't
-stream an APK from a pipe, and the install source is fixed when the session is created, so
-committing as root doesn't change it.)
+On a **rooted** phone UnknownAuto installs through root, for a single APK and a split XAPK
+alike: it creates the install session **under Google Play's own account**
+(`su <play-uid> pm install-create -i com.android.vending`), then writes the APKs and commits
+as **root**. Android records Play as both the *initiating* and the *installing* package, so
+the result is a normal, Play‑marked install, OBB files placed, no installer screen and no
+Shizuku needed. (Writing and committing run as root because a session's owner can't stream
+an APK from a pipe, and the install source is fixed when the session is created, so
+committing as root doesn't change it.) This is also the only way a **split** XAPK gets the
+mark: the installer screen takes one APK only.
 
 The first install asks the root manager (Magisk etc.) to grant UnknownAuto root — choose
-allow. A non‑rooted phone never sees a root prompt and falls back to the unmarked split
-install. If Google Play isn't installed, it falls back to a root `pm install -i
+allow. If root is denied, a single APK goes through Shizuku as on any phone. If the install
+under Play doesn't go through, root starts the installer screen as the shell user instead.
+If Google Play isn't installed, a split falls back to a root `pm install -i
 com.android.vending`, which sets the Play *installer* name but leaves the shell as the
 initiator — enough for simpler "from Play" checks, not for Android Auto on Android 11+.
+A non‑rooted phone never sees a root prompt.
+
+If Shizuku itself was started with root, UnknownAuto starts the installer through it as the
+shell user (`su 2000`): the installer refuses the APK when root starts it.
 
 For your own Car App Library app you don't need root: build **one** APK rather than splits,
 e.g. from an app bundle with `bundletool build-apks --mode=universal`. Only install XAPKs

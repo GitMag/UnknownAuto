@@ -43,6 +43,7 @@ import java.net.URL;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
@@ -123,6 +124,7 @@ public final class InstallActivity extends Activity {
     private final java.util.concurrent.ExecutorService loader =
             java.util.concurrent.Executors.newSingleThreadExecutor();
     private boolean splitInstall;   // this install is a split XAPK's session (no Play mark)
+    private boolean rootInstall;    // a single APK installed as root, under Google Play
 
     /**
      * Remembered per phone: whether the installer keeps the Play mark when the shell
@@ -148,8 +150,8 @@ public final class InstallActivity extends Activity {
         buildUi();
         print(deviceLine());
         if (Root.binaryPresent()) {
-            print("Root (su) detected — a multi-APK XAPK installs with the full Play mark "
-                    + "through it.");
+            print("Root (su) detected — UnknownAuto installs through it, with the full Play "
+                    + "mark and no installer screen (allow root when asked).");
         }
         try {
             Shizuku.addBinderReceivedListenerSticky(binderListener);
@@ -777,7 +779,14 @@ public final class InstallActivity extends Activity {
             });
             return;
         }
-        shell(installerCommand(target), out -> {
+        String[] cmd = installerCommand(target);
+        if (shizukuRunsAsRoot()) {
+            // Shizuku started with root runs our service as uid 0, and the installer refuses a
+            // content URI from root ("Invalid URI: content": it can't name a package for uid
+            // 0 to check the URI against). Start it as the shell user instead.
+            cmd = new String[]{"/system/bin/sh", "-c", asShellUser(cmd)};
+        }
+        shell(cmd, out -> {
             if (out == null || out.contains("Error") || out.contains("[exit ")) {
                 print("Installer launch failed: " + out, Color.RED);
                 shellLaunchFailed();
@@ -865,6 +874,28 @@ public final class InstallActivity extends Activity {
         } catch (Throwable t) {
             return false;
         }
+    }
+
+    /** True if Shizuku was started with root (its services then run as uid 0, not shell). */
+    private static boolean shizukuRunsAsRoot() {
+        try {
+            return Shizuku.getUid() == 0;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
+     * A root shell command that runs argv as the shell user (uid 2000), through the root
+     * manager's su (Magisk, KernelSU and APatch take a uid). The installer accepts our
+     * content URI from the shell, never from root.
+     */
+    private static String asShellUser(String[] argv) {
+        StringBuilder c = new StringBuilder();
+        for (String a : argv) {
+            c.append(c.length() > 0 ? " " : "").append(Root.q(a));
+        }
+        return "su 2000 -c " + Root.q(c.toString()) + " 2>&1";
     }
 
     /**
@@ -971,6 +1002,122 @@ public final class InstallActivity extends Activity {
         return in;
     }
 
+    // --- single APK on a rooted phone -----------------------------------------
+
+    /**
+     * The single-APK install without root: the installer started as shell through Shizuku
+     * (what current Android keeps the mark for), unless this phone already showed that only
+     * the app path keeps it; else the app path.
+     */
+    private void installWithoutRoot() {
+        if (prefs().getBoolean(SHELL_KEEPS_MARK, true) && tryShizukuInstall()) {
+            return;
+        }
+        if (ensureInstallPermission()) {
+            launchInstaller();
+        }
+    }
+
+    /**
+     * A single APK on a rooted phone takes the split route ({@link #fullMarkScript}): the
+     * session is created under Google Play's uid, written and committed as root, so Play is
+     * both the initiating and the installing package — no installer screen, no Shizuku, and
+     * no dependence on how this phone's installer treats the Play name. If that doesn't go
+     * through, root starts the installer as the shell user ({@link #launchInstallerViaRoot}).
+     * No root after all (denied, or a stray su binary): the ordinary path.
+     */
+    private void installSingleAsRoot() {
+        rootInstall = true;
+        viaShell = false;
+        verifyPending = false; // this path verifies when it returns, not via onResume
+        installStartedAt = System.currentTimeMillis();
+        final List<File> apks = Collections.singletonList(staged);
+        print("Installing as root…");
+        new Thread(() -> {
+            final String probe = Root.run("echo UA_ROOT_$(id -u)");
+            if (probe == null || !probe.contains("UA_ROOT_0")) {
+                runOnUiThread(() -> {
+                    rootInstall = false;
+                    print("UnknownAuto got no root (denied, or su doesn't work) — using the "
+                            + "installer instead.", Color.rgb(0xB0, 0x60, 0x00));
+                    installWithoutRoot();
+                });
+                return;
+            }
+            final int vuid = vendingUid();
+            if (vuid <= 0) {
+                runOnUiThread(() -> {
+                    print("Google Play isn't installed, so root can't install under it.",
+                            Color.rgb(0xB0, 0x60, 0x00));
+                    launchInstallerViaRoot();
+                });
+                return;
+            }
+            runOnUiThread(() -> print("Installing as root, under Google Play…"));
+            final String out = Root.run(fullMarkScript(apks, vuid));
+            runOnUiThread(() -> afterSingleFullMark(out));
+        }).start();
+    }
+
+    /** Result of the single-APK full-mark attempt: success -> verify; else the installer. */
+    private void afterSingleFullMark(String out) {
+        if (out == null || !out.contains("UA_ROOT_0")) {
+            rootInstall = false;
+            print("Root was denied — using the installer instead.", Color.rgb(0xB0, 0x60, 0x00));
+            installWithoutRoot();
+            return;
+        }
+        if (out.contains("UA_OK")) {
+            print("Installed as root.");
+            verify();
+            return;
+        }
+        print("The install under Google Play didn't go through"
+                + (out.contains("UA_NOSID") ? " (su couldn't open a session as Google Play)."
+                                            : ":"), Color.rgb(0xB0, 0x60, 0x00));
+        printPmLines(out);
+        launchInstallerViaRoot();
+    }
+
+    /**
+     * Root starts the system installer as the shell user (uid 2000): the launch Shizuku makes
+     * on an unrooted phone. Not as root itself: the installer takes its caller from the
+     * launch, and refuses a content URI from uid 0 ("Invalid URI: content"). Android 14 and
+     * older need the installer started for a result (see {@link #runViaShizuku}), which a
+     * shell command can't do; there, and if the shell can't start it, the ordinary path.
+     */
+    private void launchInstallerViaRoot() {
+        rootInstall = false;
+        final ComponentName target = systemInstallerActivity();
+        if (Build.VERSION.SDK_INT <= 34 || target == null) {
+            installWithoutRoot();
+            return;
+        }
+        grantToInstallers(ApkProvider.uriFor());
+        print("starting the installer (" + target.getPackageName() + ") as shell, through "
+                + "root…");
+        print("tap Update / Install if it asks (and “Install anyway” if Play Protect asks)…");
+        verifyPending = true;
+        sawPause = false;
+        viaShell = true;
+        launchGen++;
+        final String script = "echo UA_ROOT_$(id -u)\n" + asShellUser(installerCommand(target))
+                + " || echo UA_FAIL\n";
+        new Thread(() -> {
+            final String out = Root.run(script);
+            runOnUiThread(() -> {
+                if (out != null && out.contains("UA_ROOT_0") && !out.contains("UA_FAIL")
+                        && !out.contains("Error")) {
+                    print("Installer launched as shell.");
+                    return;
+                }
+                print("Installer launch through root failed:", Color.RED);
+                printPmLines(out);
+                shellLaunchFailed();
+            });
+        }).start();
+    }
+
     // --- split XAPK: install as root when the phone is rooted ---------------
 
     /**
@@ -1068,7 +1215,7 @@ public final class InstallActivity extends Activity {
             return;
         }
         if (out.contains("UA_OK")) {
-            print("Installed as root, under Google Play.");
+            print("Installed as root.");
             verify();
             return;
         }
@@ -1572,7 +1719,7 @@ public final class InstallActivity extends Activity {
                         Color.rgb(0x1B, 0x7A, 0x1B));
                 toast(label + " installed — Android Auto will accept it");
                 print("✔ Android Auto will accept " + targetPackage, Color.rgb(0x1B, 0x7A, 0x1B));
-                if (!splitInstall) {
+                if (!splitInstall && !rootInstall) {
                     prefs().edit().putBoolean(SHELL_KEEPS_MARK, viaShell).apply();
                 }
                 copyObbs();
@@ -1597,6 +1744,15 @@ public final class InstallActivity extends Activity {
             } else {
                 print("✖ installed without the Play mark (initiator=" + initiating
                         + ", installer=" + installer + ")", Color.RED);
+                if (rootInstall) {
+                    // this phone's su didn't create the session as Google Play (it ran it
+                    // as root): the installer screen, started as shell, still can
+                    installedBefore = now.lastUpdateTime;
+                    print("Root installed it, but not under Google Play; starting the "
+                            + "installer as shell once…", Color.rgb(0xB0, 0x60, 0x00));
+                    launchInstallerViaRoot(); // clears rootInstall: this runs once
+                    return;
+                }
                 String other = thirdPartyInstaller(initiating, installer);
                 if (other != null) {
                     String app = other.isEmpty() ? "the installer app you use" : other;
@@ -1747,6 +1903,7 @@ public final class InstallActivity extends Activity {
                 banner.setVisibility(View.GONE);
                 retried = false;
                 splitInstall = false;
+                rootInstall = false;
                 if (!preflight()) {
                     return;
                 }
@@ -1754,14 +1911,11 @@ public final class InstallActivity extends Activity {
                     installSplitBundle();
                     return;
                 }
-                // Shell first (what current Android keeps the mark for), unless this phone
-                // already showed that only the app path keeps it.
-                if (prefs().getBoolean(SHELL_KEEPS_MARK, true) && tryShizukuInstall()) {
+                if (Root.binaryPresent()) {
+                    installSingleAsRoot();
                     return;
                 }
-                if (ensureInstallPermission()) {
-                    launchInstaller();
-                }
+                installWithoutRoot();
             }
         });
         root.addView(installButton, buttonParams(dp(4)));

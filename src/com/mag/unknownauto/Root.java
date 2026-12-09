@@ -6,19 +6,18 @@ import java.io.InputStream;
 import java.io.OutputStream;
 
 /**
- * Runs commands as root through {@code su}, for the phone-only install path on a rooted
- * device — an alternative to Shizuku that needs no separate app or wireless-debugging setup.
+ * Runs commands as root through {@code su}, for the install path on a rooted device — an
+ * alternative to Shizuku that needs no separate app or wireless-debugging setup.
  *
- * <p>What root adds over the ordinary install: a <b>multi-APK (split) XAPK</b> installs in
- * one {@code pm} session, silently (no taps), with the installer recorded as
- * {@code com.android.vending}. It cannot give a split install the full Android-Auto mark —
- * Android forces {@code initiatingPackageName=com.android.shell} for any shell/root install,
- * and only the single-APK installer GUI can set {@code initiatingPackageName=packageinstaller}
- * — so a split Car-App-Library app still won't project. Everything else (a clean, silent
- * install of a split app, its expansion files placed, the Play installer name) it does do.
+ * <p>On a rooted phone UnknownAuto creates the install session under Google Play's own uid
+ * ({@code su <play-uid> -c 'pm install-create -i com.android.vending …'}) and writes and
+ * commits it as root, so Android records Play as both the initiating and the installing
+ * package: the full Android Auto mark, for a single APK and for a split XAPK alike, with no
+ * installer screen. If that fails, root starts the system installer as the shell user
+ * ({@code su 2000}); never as root, since the installer refuses a content URI from uid 0.
  *
- * <p>Nothing here runs unless the user installs a split XAPK on a rooted phone, and {@code su}
- * is invoked only then — so a non-rooted phone never sees a root prompt.
+ * <p>{@code su} is invoked only when the user taps Install on a phone where a su binary
+ * exists, so a non-rooted phone never sees a root prompt.
  */
 final class Root {
 
